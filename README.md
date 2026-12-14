@@ -69,6 +69,15 @@ targets and shared Cargo build directories under `ROOT`, profiling outputs
 (`*.profraw`, `*.profdata`, `*.gcda`, `*.gcno`), and secondary log files
 (`*.log`, `*.out`, and rotated `*.log.*`/`*.out.*`).
 
+Cleanup is lock-safe and symlink-safe across concurrent Cargo builds: before
+cleaning or removing a target/build directory, the tool verifies profile
+subdirectories and lock files without following symlinks (`O_NOFOLLOW`) and
+non-blockingly acquires all Cargo profile locks (`.cargo-lock`,
+`.cargo-build-lock`, `.cargo-artifact-lock`). Any directory currently held by
+an active Cargo build is safely skipped (`skipped-busy-cargo-lock`) instead of
+racing or hanging. Pass `--keep-recent DUR` (e.g. `24h`, `7d`) to also keep
+recently active targets/build-dirs (`skipped-recent`) while cleaning cold ones.
+
 File cleanup never deletes content that is not disposable:
 
 - Git-tracked files are kept. The tool runs `git ls-files` once per repository
@@ -95,7 +104,8 @@ Useful options:
 ```text
 --dry-run             Plan only (the default)
 --clean               Clean all discovered targets, orphans, profiling, and log files
-                      (or prune selected stale buckets when combined with --stale)
+                      (or apply pruning/compaction when combined with --stale or --compact)
+--keep-recent DUR     Skip targets/build-dirs active within DUR (e.g. 30m, 24h, 7d)
 --jobs N, -j N        Cargo/orphan workers (default: up to 8); scan threads (default: up to 12)
 --measure             Measure all candidate directories during dry-run
 --throttle            Lower CPU/disk priority (nice 19, background QoS, throttled I/O)
@@ -103,6 +113,41 @@ Useful options:
 --all                 Print every secondary candidate instead of a bounded list
 --json                Emit a machine-readable report
 --help
+```
+
+## Compaction mode (`--compact`)
+
+`--compact` shrinks active Cargo `target/` and split `build.build-dir`
+(e.g. `~/.cargo/build/<hash>/`) profile directories **in place** without wiping
+hot builds — working across both direct `cargo` builds and wrapper tools such as
+`mint` or `make`. It is a read-only dry-run by default; add `--clean` to apply:
+
+```text
+rust-artifact-cleaner ~/.cargo/build --compact                       # dry-run plan across split build-dirs
+rust-artifact-cleaner ~/.cargo/build --compact --clean               # apply compaction in place
+rust-artifact-cleaner ~ --compact --clean --max-size 8G --max-age 14 # cap per-profile size and age
+```
+
+What `--compact` removes (holding Cargo's profile locks while renaming into a
+per-profile trash directory, fingerprint first, then deleting outside the lock):
+
+- **Superseded incremental `.rcgu.o` / `.rcgu.dwo` object files** left behind
+  by earlier `rustc` invocations inside kept units (especially macOS
+  `split-debuginfo=unpacked`), with hardlink-aware byte accounting.
+- **Stale `rustc` toolchain units** (and transitive dependents via Cargo's
+  fingerprint `deps` graph) beyond `--keep-toolchains` (default: `1`).
+- **Excess unit hashes** beyond `--keep-units` per `(package, target-kind)`
+  (default: `2`), plus optional `--max-age` / `--max-size` excess — always
+  preserving the latest build batch and transitive dependencies of kept units.
+- **Excess `incremental/<crate>-<id>` caches** beyond the surviving unit count
+  for each crate.
+
+```text
+--compact             Compact Cargo profile dirs in place (dry-run unless --clean is given)
+--keep-units N        Keep newest N unit hashes per (package, target-kind) (default: 2; 0 = unlimited)
+--keep-toolchains N   Keep newest N rustc toolchain hashes per profile (default: 1; 0 = unlimited)
+--max-age DAYS        Also evict unreferenced units older than DAYS (keeps latest build)
+--max-size SIZE       Per-profile size cap, e.g. 8G (evicts oldest unreferenced units first)
 ```
 
 ## Stale-artifact mode

@@ -11,15 +11,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 #[cfg(test)]
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
+mod compact;
 mod listing;
 mod stale;
 mod throttle;
 mod usage;
 
+use compact::CompactOptions;
 use listing::{Kind, Lister};
 use stale::{Bucket, StaleOptions};
 use usage::UsageOptions;
@@ -91,6 +93,8 @@ struct Options {
     throttle: bool,
     usage: Option<UsageOptions>,
     stale: Option<StaleOptions>,
+    compact: Option<CompactOptions>,
+    keep_recent: Option<Duration>,
     measure: bool,
     secondary: bool,
     clean_orphans: bool,
@@ -472,7 +476,7 @@ struct CleanResult {
 
 #[derive(Debug)]
 enum ParseResult {
-    Options(Options),
+    Options(Box<Options>),
     Help,
 }
 
@@ -488,7 +492,7 @@ fn main() {
     };
 
     let options = match parsed {
-        ParseResult::Options(options) => options,
+        ParseResult::Options(options) => *options,
         ParseResult::Help => {
             print_usage();
             return;
@@ -526,6 +530,21 @@ fn run(options: Options) -> Result<(), String> {
             default_scan_threads()
         };
         return stale::run(&root, stale_options, options.json, threads);
+    }
+
+    if let Some(compact_options) = &options.compact {
+        let scan_threads = if options.jobs_explicit {
+            options.jobs
+        } else {
+            default_scan_threads()
+        };
+        return compact::run(
+            &root,
+            compact_options,
+            options.json,
+            options.jobs,
+            scan_threads,
+        );
     }
 
     let scan_threads = if options.jobs_explicit {
@@ -608,14 +627,27 @@ fn run(options: Options) -> Result<(), String> {
     };
 
     let mut to_measure_indices = Vec::new();
+    let keep_recent_cutoff = options
+        .keep_recent
+        .and_then(|window| SystemTime::now().checked_sub(window));
     for (index, target) in report.targets.iter_mut().enumerate() {
         target.protected = current_exe
             .as_deref()
             .is_some_and(|executable| executable.starts_with(&target.path));
         if target.protected {
             target.status = "protected-running-binary".to_string();
-        } else if report.measured {
-            to_measure_indices.push(index);
+        } else {
+            if let Some(cutoff) = keep_recent_cutoff {
+                if (target.kind == "cargo-target" || target.kind == "orphan-rust-target")
+                    && compact::newest_target_activity(&target.path)
+                        .is_some_and(|modified| modified >= cutoff)
+                {
+                    target.status = "skipped-recent".to_string();
+                }
+            }
+            if report.measured {
+                to_measure_indices.push(index);
+            }
         }
     }
     if !to_measure_indices.is_empty() {
@@ -752,6 +784,9 @@ where
     let mut stale_options = StaleOptions::default();
     let mut stale_requested = false;
     let mut stale_buckets: Vec<Bucket> = Vec::new();
+    let mut compact_options = CompactOptions::default();
+    let mut compact_requested = false;
+    let mut keep_recent: Option<Duration> = None;
     let mut measure = false;
     let mut print_all = false;
     let mut json = false;
@@ -810,6 +845,33 @@ where
             "--skip-pr-check" => {
                 stale_options.skip_pr_check = true;
                 stale_requested = true;
+            }
+            "--compact" => compact_requested = true,
+            "--keep-units" => {
+                let value = option_value(&name, inline_value, &mut arguments)?;
+                let count = parse_count(&name, &value)?;
+                compact_options.keep_units = (count > 0).then_some(count);
+                compact_requested = true;
+            }
+            "--keep-toolchains" => {
+                let value = option_value(&name, inline_value, &mut arguments)?;
+                let count = parse_count(&name, &value)?;
+                compact_options.keep_toolchains = (count > 0).then_some(count);
+                compact_requested = true;
+            }
+            "--max-age" => {
+                let value = option_value(&name, inline_value, &mut arguments)?;
+                compact_options.max_age_days = Some(parse_count(&name, &value)? as u64);
+                compact_requested = true;
+            }
+            "--max-size" => {
+                let value = option_value(&name, inline_value, &mut arguments)?;
+                compact_options.max_size_bytes = Some(usage::parse_size(&value)?);
+                compact_requested = true;
+            }
+            "--keep-recent" => {
+                let value = option_value(&name, inline_value, &mut arguments)?;
+                keep_recent = Some(compact::parse_duration(&value)?);
             }
             "--usage" => usage_requested = true,
             "--top" => {
@@ -891,6 +953,18 @@ where
     if usage_requested && stale_requested {
         return Err("usage options (--usage, ...) cannot be combined with --stale".to_string());
     }
+    if compact_requested && usage_requested {
+        return Err("compact options (--compact, ...) cannot be combined with --usage".to_string());
+    }
+    if compact_requested && stale_requested {
+        return Err("compact options (--compact, ...) cannot be combined with --stale".to_string());
+    }
+    if keep_recent.is_some() && (usage_requested || stale_requested || compact_requested) {
+        return Err(
+            "--keep-recent only applies to default/--clean mode (not --usage, --stale, or --compact)"
+                .to_string(),
+        );
+    }
     if stale_requested {
         if let Some(env_dirs) = env::var_os("ARTIFACT_CLEANER_STALE_DIRS") {
             for path in env::split_paths(&env_dirs) {
@@ -904,8 +978,11 @@ where
         }
         stale_options.clean = is_clean;
     }
+    if compact_requested {
+        compact_options.clean = is_clean;
+    }
 
-    Ok(ParseResult::Options(Options {
+    Ok(ParseResult::Options(Box::new(Options {
         root: root.unwrap_or(env::current_dir().map_err(|error| error.to_string())?),
         mode,
         jobs,
@@ -913,6 +990,8 @@ where
         throttle,
         usage: usage_requested.then_some(usage_options),
         stale: stale_requested.then_some(stale_options),
+        compact: compact_requested.then_some(compact_options),
+        keep_recent,
         measure,
         secondary,
         clean_orphans: is_clean,
@@ -920,7 +999,7 @@ where
         clean_logs: is_clean,
         print_all,
         json,
-    }))
+    })))
 }
 
 fn option_value<I>(name: &str, inline: Option<String>, arguments: &mut I) -> Result<String, String>
@@ -972,7 +1051,8 @@ database/Kafka data logs are kept.\n\
 Options:\n\
   --dry-run             Plan only (default)\n\
   --clean               Clean discovered targets, orphans, profiling outputs, and logs\n\
-                        (or prune selected stale buckets when combined with --stale)\n\
+                        (or apply pruning/compaction when combined with --stale or --compact)\n\
+  --keep-recent DUR     Skip targets/build-dirs with build activity within DUR (e.g. 30m, 24h, 7d)\n\
   -j, --jobs N          Cargo/orphan workers (default: up to 8); scan threads (default: up to 12)\n\
   --measure             Measure candidate directories during dry-run\n\
   --throttle            Lower CPU/disk priority (nice 19, background QoS, throttled I/O)\n\
@@ -980,6 +1060,13 @@ Options:\n\
   --all                 Print every secondary candidate\n\
   --json                Emit a machine-readable report\n\
   -h, --help            Show this help\n\
+\n\
+Compaction mode (non-destructive dry-run by default; add --clean to apply; keeps hot builds warm):\n\
+  --compact             Compact Cargo profile dirs (superseded .rcgu.o, stale rustc, excess hashes/caches)\n\
+  --keep-units N        Keep newest N unit hashes per (package, target-kind) (default: 2; 0 = unlimited)\n\
+  --keep-toolchains N   Keep newest N rustc toolchain hashes per profile (default: 1; 0 = unlimited)\n\
+  --max-age DAYS        Also evict unreferenced units older than DAYS (always keeps latest build)\n\
+  --max-size SIZE       Per-profile size cap, e.g. 8G (evicts oldest unreferenced units first)\n\
 \n\
 Stale-artifact mode (parallel audit by default; add --clean to prune; keeps hot caches):\n\
   --stale               Audit/prune stale buckets (worktrees, copilot-files, docker, rustup, extra-dirs)\n\
@@ -2095,6 +2182,7 @@ fn apply_cargo_cleanup(report: &mut Report, jobs: usize) {
             .map(|task| task.covered_target_indices.clone())
             .unwrap_or_default();
         let parent_path = report.targets[result.target_index].path.clone();
+        let parent_status = result.status.clone();
         let target = &mut report.targets[result.target_index];
         target.after_bytes = result.after_bytes;
         target.status = result.status;
@@ -2102,7 +2190,7 @@ fn apply_cargo_cleanup(report: &mut Report, jobs: usize) {
             .reclaimed_bytes
             .saturating_add(result.reclaimed_bytes);
         report.errors.extend(result.errors);
-        update_covered_targets(report, &parent_path, &covered_target_indices);
+        update_covered_targets(report, &parent_path, &parent_status, &covered_target_indices);
     }
 
     if panicked_workers > 0 {
@@ -2130,7 +2218,7 @@ fn plan_cargo_clean_tasks(report: &mut Report) -> Vec<CleanTask> {
     let mut commands = BTreeSet::new();
     let mut tasks = Vec::new();
     for (target_index, target) in report.targets.iter_mut().enumerate() {
-        if target.protected {
+        if target.protected || target.status == "skipped-recent" {
             continue;
         }
         if target.kind != "cargo-target" {
@@ -2185,8 +2273,17 @@ fn plan_cargo_clean_tasks(report: &mut Report) -> Vec<CleanTask> {
 fn update_covered_targets(
     report: &mut Report,
     parent_path: &Path,
+    parent_status: &str,
     covered_target_indices: &[usize],
 ) {
+    if parent_status == "skipped-busy-cargo-lock" || parent_status == "unsafe-profile-skipped" {
+        for &covered_target_index in covered_target_indices {
+            let target = &mut report.targets[covered_target_index];
+            target.after_bytes = target.before_bytes;
+            target.status = parent_status.to_string();
+        }
+        return;
+    }
     for covered_target_index in covered_target_indices {
         let covered_path = report.targets[*covered_target_index].path.clone();
         if !covered_path.exists() {
@@ -2316,6 +2413,43 @@ fn run_cargo_clean_task(
     );
 
     let mut errors = Vec::new();
+    match compact::try_lock_target(&task.path) {
+        Ok(Some(locks)) => {
+            // Release locks before handing off to `cargo clean`, which takes its own locks.
+            drop(locks);
+        }
+        Ok(None) => {
+            eprintln!(
+                "{prefix} skipped {} (Cargo lock held by active build)",
+                task.path.display()
+            );
+            return CleanResult {
+                target_index: task.target_index,
+                after_bytes: task.before_bytes,
+                reclaimed_bytes: 0,
+                status: "skipped-busy-cargo-lock".to_string(),
+                errors,
+            };
+        }
+        Err(error) => {
+            errors.push(format!(
+                "refusing unsafe Cargo profile in {}: {error}",
+                task.path.display()
+            ));
+            eprintln!(
+                "{prefix} skipped {} due to unsafe profile: {error}",
+                task.path.display()
+            );
+            return CleanResult {
+                target_index: task.target_index,
+                after_bytes: task.before_bytes,
+                reclaimed_bytes: 0,
+                status: "unsafe-profile-skipped".to_string(),
+                errors,
+            };
+        }
+    }
+
     let mut command = Command::new("cargo");
     if let Some(manifest_dir) = task.manifest.parent().filter(|dir| dir.is_dir()) {
         command.current_dir(manifest_dir);
@@ -2546,7 +2680,10 @@ fn remove_orphan_targets(report: &mut Report, jobs: usize) {
 
     let mut tasks: Vec<OrphanTask> = Vec::new();
     for (target_index, target) in report.targets.iter_mut().enumerate() {
-        if target.kind != "orphan-rust-target" || target.protected {
+        if target.kind != "orphan-rust-target"
+            || target.protected
+            || target.status == "skipped-recent"
+        {
             continue;
         }
         let covered_by_cleaned_ancestor = cleaned_ancestors
@@ -2624,25 +2761,45 @@ fn remove_orphan_targets(report: &mut Report, jobs: usize) {
                 );
                 let mut errors = Vec::new();
                 let (status, after_bytes, reclaimed_bytes) =
-                    match remove_dir_all_parallel(&task.path, sub_threads) {
-                    Ok(()) => (
-                        "orphan-removed".to_string(),
-                        Some(0),
-                        task.before_bytes.unwrap_or(0),
-                    ),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => (
-                        "orphan-removed".to_string(),
-                        Some(0),
-                        task.before_bytes.unwrap_or(0),
-                    ),
-                    Err(error) => {
-                        errors.push(format!(
-                            "cannot remove orphan target {}: {error}",
-                            task.path.display()
-                        ));
-                        ("orphan-remove-failed".to_string(), None, 0)
-                    }
-                };
+                    match compact::try_lock_target(&task.path) {
+                        Ok(Some(_cargo_locks)) => {
+                            match remove_dir_all_parallel(&task.path, sub_threads) {
+                                Ok(()) => (
+                                    "orphan-removed".to_string(),
+                                    Some(0),
+                                    task.before_bytes.unwrap_or(0),
+                                ),
+                                Err(error) if error.kind() == io::ErrorKind::NotFound => (
+                                    "orphan-removed".to_string(),
+                                    Some(0),
+                                    task.before_bytes.unwrap_or(0),
+                                ),
+                                Err(error) => {
+                                    errors.push(format!(
+                                        "cannot remove orphan target {}: {error}",
+                                        task.path.display()
+                                    ));
+                                    ("orphan-remove-failed".to_string(), None, 0)
+                                }
+                            }
+                        }
+                        Ok(None) => (
+                            "skipped-busy-cargo-lock".to_string(),
+                            task.before_bytes,
+                            0,
+                        ),
+                        Err(error) => {
+                            errors.push(format!(
+                                "refusing unsafe Cargo profile in {}: {error}",
+                                task.path.display()
+                            ));
+                            (
+                                "unsafe-profile-skipped".to_string(),
+                                task.before_bytes,
+                                0,
+                            )
+                        }
+                    };
                 eprintln!(
                     "{prefix} finished with {status}; reclaimed {}; elapsed {:.2?}",
                     format_bytes(Some(reclaimed_bytes)),
@@ -2683,6 +2840,7 @@ fn remove_orphan_targets(report: &mut Report, jobs: usize) {
             .map(|task| task.covered_target_indices.clone())
             .unwrap_or_default();
         let parent_path = report.targets[result.target_index].path.clone();
+        let parent_status = result.status.clone();
         let target = &mut report.targets[result.target_index];
         target.after_bytes = result.after_bytes;
         target.status = result.status;
@@ -2690,7 +2848,7 @@ fn remove_orphan_targets(report: &mut Report, jobs: usize) {
             .reclaimed_bytes
             .saturating_add(result.reclaimed_bytes);
         report.errors.extend(result.errors);
-        update_covered_targets(report, &parent_path, &covered_target_indices);
+        update_covered_targets(report, &parent_path, &parent_status, &covered_target_indices);
     }
 
     if panicked_workers > 0 {
@@ -3888,5 +4046,60 @@ target-dir = "not-a-build-target"
         // Explicitly pointing root inside Library must not prune Library.
         let explicit = PrunePolicy::for_scan(&library, Some(&home), &log_policy);
         assert!(!explicit.prunes(&library));
+    }
+
+    #[test]
+    fn parses_compact_and_keep_recent_options() {
+        let ParseResult::Options(opts) = parse_options([
+            "tool".to_string(),
+            "/tmp".to_string(),
+            "--compact".to_string(),
+            "--keep-units=3".to_string(),
+            "--keep-toolchains".to_string(),
+            "0".to_string(),
+            "--max-age=14".to_string(),
+            "--max-size=8G".to_string(),
+            "--clean".to_string(),
+        ])
+        .expect("parse compact options") else {
+            panic!("expected options");
+        };
+        let compact = opts.compact.expect("compact options");
+        assert!(compact.clean);
+        assert_eq!(compact.keep_units, Some(3));
+        assert_eq!(compact.keep_toolchains, None);
+        assert_eq!(compact.max_age_days, Some(14));
+        assert_eq!(compact.max_size_bytes, Some(8 * 1024 * 1024 * 1024));
+
+        let ParseResult::Options(clean_opts) = parse_options([
+            "tool".to_string(),
+            "/tmp".to_string(),
+            "--clean".to_string(),
+            "--keep-recent=24h".to_string(),
+        ])
+        .expect("parse keep-recent") else {
+            panic!("expected options");
+        };
+        assert_eq!(clean_opts.keep_recent, Some(Duration::from_secs(86_400)));
+
+        // Mutual exclusions
+        assert!(parse_options([
+            "tool".to_string(),
+            "--compact".to_string(),
+            "--usage".to_string(),
+        ])
+        .is_err());
+        assert!(parse_options([
+            "tool".to_string(),
+            "--compact".to_string(),
+            "--stale".to_string(),
+        ])
+        .is_err());
+        assert!(parse_options([
+            "tool".to_string(),
+            "--compact".to_string(),
+            "--keep-recent=1d".to_string(),
+        ])
+        .is_err());
     }
 }

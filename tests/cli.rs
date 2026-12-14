@@ -400,3 +400,182 @@ fn stale_worktrees_prunes_clean_merged_and_keeps_dirty() {
     assert!(!merged_wt.exists(), "clean merged worktree should be removed");
     assert!(dirty_wt.exists(), "dirty worktree must be kept");
 }
+
+#[test]
+fn clean_and_compact_skip_profiles_held_by_cargo_locks() {
+    let fixture = TempDir::new();
+    let root = fixture.path.join("workspace");
+    let busy_crate = create_crate(&root, "busy_crate");
+    let busy_lock_path = busy_crate.join("target/debug/.cargo-build-lock");
+    write_file(&busy_lock_path, b"");
+    let free_crate = create_crate(&root, "free_crate");
+
+    let busy_orphan = root.join("orphan-build");
+    write_file(
+        &busy_orphan.join("CACHEDIR.TAG"),
+        b"Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n",
+    );
+    write_file(&busy_orphan.join("debug/build/pkg/0123456789abcdef/out/a.rlib"), b"1234");
+    let orphan_lock_path = busy_orphan.join("debug/.cargo-build-lock");
+    write_file(&orphan_lock_path, b"");
+
+    create_fake_cargo(&fixture.path);
+
+    let lock_crate = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&busy_lock_path)
+        .expect("open crate lock");
+    lock_crate.lock().expect("lock crate profile");
+    let lock_orphan = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&orphan_lock_path)
+        .expect("open orphan lock");
+    lock_orphan.lock().expect("lock orphan profile");
+
+    // 1. `--compact --clean` skips both busy profiles.
+    let compact = Command::new(env!("CARGO_BIN_EXE_rust-artifact-cleaner"))
+        .args([root.as_os_str(), "--compact".as_ref(), "--clean".as_ref(), "--json".as_ref()])
+        .output()
+        .expect("run compact");
+    let compact_stdout = String::from_utf8(compact.stdout).unwrap();
+    assert!(compact.status.success(), "{}", String::from_utf8_lossy(&compact.stderr));
+    assert!(compact_stdout.contains("\"busy_profiles\": 2"), "{compact_stdout}");
+    assert!(compact_stdout.contains("\"status\":\"skipped-busy-cargo-lock\""));
+
+    // 2. `--clean` skips busy crate & busy orphan while still cleaning free_crate.
+    let clean = Command::new(env!("CARGO_BIN_EXE_rust-artifact-cleaner"))
+        .args([root.as_os_str(), "--clean".as_ref(), "--json".as_ref()])
+        .env("PATH", path_with_fake_cargo(&fixture.path))
+        .env("FAKE_CARGO_LOG", fixture.path.join("cargo.log"))
+        .output()
+        .expect("run clean");
+    let clean_stdout = String::from_utf8(clean.stdout).unwrap();
+    assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
+    assert!(clean_stdout.contains("\"status\":\"skipped-busy-cargo-lock\""), "{clean_stdout}");
+    assert!(busy_crate.join("target").exists(), "busy cargo target must not be deleted");
+    assert!(busy_orphan.exists(), "busy orphan target must not be deleted");
+    assert!(!free_crate.join("target").exists(), "unlocked target should be cleaned");
+
+    drop(lock_crate);
+    drop(lock_orphan);
+}
+
+#[test]
+fn clean_keep_recent_skips_active_targets_and_cleans_old_ones() {
+    extern "C" {
+        fn utimes(path: *const std::ffi::c_char, times: *const [i64; 4]) -> i32;
+    }
+    let set_old_mtime = |path: &Path| {
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let old = 1_600_000_000i64;
+        let times = [old, 0, old, 0];
+        // SAFETY: valid C string and two timevals.
+        assert_eq!(unsafe { utimes(c_path.as_ptr(), &times) }, 0);
+    };
+
+    let fixture = TempDir::new();
+    let root = fixture.path.join("workspace");
+    let recent = create_crate(&root, "recent_crate");
+    write_file(&recent.join("target/debug/.cargo-build-lock"), b"");
+    let stale = create_crate(&root, "stale_crate");
+    let stale_lock = stale.join("target/debug/.cargo-build-lock");
+    write_file(&stale_lock, b"");
+    set_old_mtime(&stale_lock);
+
+    create_fake_cargo(&fixture.path);
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-artifact-cleaner"))
+        .args([
+            root.as_os_str(),
+            "--clean".as_ref(),
+            "--keep-recent=1h".as_ref(),
+            "--json".as_ref(),
+        ])
+        .env("PATH", path_with_fake_cargo(&fixture.path))
+        .env("FAKE_CARGO_LOG", fixture.path.join("cargo.log"))
+        .output()
+        .expect("run clean with keep-recent");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(stdout.contains("\"status\":\"skipped-recent\""), "{stdout}");
+    assert!(recent.join("target").exists(), "recent target must be kept");
+    assert!(!stale.join("target").exists(), "stale target should be cleaned");
+}
+
+#[test]
+fn compact_prunes_real_cargo_superseded_objects_without_triggering_rebuild() {
+    let fixture = TempDir::new();
+    let crate_dir = fixture.path.join("demo");
+    let target_dir = fixture.path.join("target");
+    let build_dir = fixture.path.join("build");
+    write_file(
+        &crate_dir.join("Cargo.toml"),
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &crate_dir.join("src/main.rs"),
+        b"fn helper() -> i32 { 1 }\nfn main() { println!(\"{}\", helper()); }\n",
+    );
+
+    let run_cargo_build = || {
+        Command::new("cargo")
+            .args(["build", "--manifest-path"])
+            .arg(crate_dir.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .env("CARGO_BUILD_BUILD_DIR", &build_dir)
+            .env("CARGO_INCREMENTAL", "1")
+            .env("RUSTC_WRAPPER", "")
+            .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+            .output()
+            .expect("run real cargo build")
+    };
+
+    let first = run_cargo_build();
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+
+    // Wait >1s so the second rustc invocation has a strictly newer mtime than the first.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    write_file(
+        &crate_dir.join("src/main.rs"),
+        b"fn helper() -> i32 { 2 }\nfn main() { println!(\"{}\", helper()); }\n",
+    );
+    let second = run_cargo_build();
+    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+
+    // Compact the build directory in place.
+    let compact = Command::new(env!("CARGO_BIN_EXE_rust-artifact-cleaner"))
+        .args([
+            build_dir.as_os_str(),
+            "--compact".as_ref(),
+            "--clean".as_ref(),
+            "--json".as_ref(),
+        ])
+        .output()
+        .expect("run compact on real cargo build-dir");
+    let compact_stdout = String::from_utf8(compact.stdout).unwrap();
+    assert!(compact.status.success(), "{}", String::from_utf8_lossy(&compact.stderr));
+    assert!(compact_stdout.contains("\"mode\": \"compact-clean\""), "{compact_stdout}");
+    // On macOS (split-debuginfo=unpacked default), the second incremental compile leaves
+    // superseded `.rcgu.o` files that `--compact` reclaims.
+    #[cfg(target_os = "macos")]
+    {
+        assert!(
+            !compact_stdout.contains("\"superseded_object_files\": 0,"),
+            "expected superseded macOS .rcgu.o files to be pruned: {compact_stdout}"
+        );
+        assert!(
+            !compact_stdout.contains("\"reclaimed_bytes\": 0,"),
+            "expected non-zero reclaimed bytes: {compact_stdout}"
+        );
+    }
+
+    // Subsequent `cargo build` must be a complete no-op (nothing recompiled!).
+    let third = run_cargo_build();
+    let third_stderr = String::from_utf8_lossy(&third.stderr);
+    assert!(third.status.success(), "{third_stderr}");
+    assert!(
+        !third_stderr.contains("Compiling"),
+        "compaction must not force Cargo to recompile: {third_stderr}"
+    );
+}
